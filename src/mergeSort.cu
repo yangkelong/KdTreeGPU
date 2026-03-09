@@ -1,4 +1,4 @@
-//
+﻿//
 //  mergeSort.cu
 //
 //  Created by John Robinson on 7/15/15.
@@ -775,7 +775,8 @@ void Gpu::mergeSortSmpl(
 		oVal = d_BufVal;
 		oRef = d_BufRef;
 	}
-
+	// maxSampleCount = 1 + (N / SAMPLE_STRIDE);
+	// std::cout<<N<<"???"<<maxSampleCount<<std::endl;
 	assert(N <= (SAMPLE_STRIDE * maxSampleCount));
 	assert(N % SHARED_SIZE_LIMIT == 0);
 

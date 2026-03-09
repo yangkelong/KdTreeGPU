@@ -41,7 +41,7 @@
 
 #include "KdNode.h"
 
-
+// 这部分宏定义 只有SHARED_SIZE_LIMIT在 buildKdTree.cu中使用了
 #ifndef SHARED_SIZE_LIMIT
 #define SHARED_SIZE_LIMIT (1024U)
 #define     SAMPLE_STRIDE (128)

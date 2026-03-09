@@ -41,6 +41,9 @@
 #define         SAMPLE_STRIDE 128
 #define MERGE_PATH_BLOCK_SIZE 512U
 
+// #define     SHARED_SIZE_LIMIT 32U
+// #define         SAMPLE_STRIDE 32
+// #define MERGE_PATH_BLOCK_SIZE 32U
 
 
 

@@ -1,4 +1,4 @@
-//
+
 //  KdTreeGPUsms.cu
 //
 //  Created by John Robinson on 7/15/15.
@@ -91,12 +91,13 @@ using namespace std;
 
 
 //#if __cplusplus != 201103L
-#if 0
+// #if 0
+#if defined(_WIN32)
 
 #include <chrono>
 #define TIMER_DECLARATION()						\
 		auto startTime = std::chrono::high_resolution_clock::now();		\
-		auto endTime = <std::chrono::high_resolution_clock::now();
+		auto endTime = std::chrono::high_resolution_clock::now();
 #define TIMER_START()							\
 		startTime = std::chrono::high_resolution_clock::now(); // high_resolution_clock::is_steady
 #define TIMER_STOP(__TIMED)						\
@@ -208,7 +209,7 @@ sint KdNode::verifyKdTree( const KdNode kdNodes[], const KdCoord coords[], const
  *
  * returns: a KdNode pointer to the root of the k-d tree
  */
-KdNode* KdNode::createKdTree(KdNode kdNodes[], KdCoord coordinates[],  const sint numDimensions, const sint numTuples)
+KdNode* KdNode::createKdTree(KdNode kdNodes[], KdCoord coordinates[],  const sint numDimensions, const sint numTuples, bool isTest)
 {
 
 	TIMER_DECLARATION();
@@ -221,10 +222,13 @@ KdNode* KdNode::createKdTree(KdNode kdNodes[], KdCoord coordinates[],  const sin
 	// Sort the reference array using multiple threads if possible.
 
 	TIMER_START();
-	sint end[numDimensions]; // Array used to collect results of the remove duplicates function
-	Gpu::mergeSort(end, numTuples, numDimensions);
-	TIMER_STOP (double sortTime);
+	//sint end[numDimensions]; // Array used to collect results of the remove duplicates function
+	sint* end = new sint [numDimensions];
+	//Gpu::mergeSort(end, numTuples, numDimensions, isTest);
+	Gpu::thrustLexsort(end, numTuples, numDimensions, isTest);
 
+	TIMER_STOP (double sortTime);
+	printf("end's value %d,%d,%d \n", end[0], end[1], end[2]);
 	// Check that the same number of references was removed from each reference array.
 	for (sint i = 0; i < numDimensions-1; i++) {
 		if (end[i] < 0) {
@@ -243,6 +247,11 @@ KdNode* KdNode::createKdTree(KdNode kdNodes[], KdCoord coordinates[],  const sin
 				exit(1);
 			}
 		}
+	}
+	
+	// 如果 ifTest 打印重复的refrence数组和对应元素
+	if(isTest){
+		Gpu::printDupTuple(end[0], numTuples, numDimensions, coordinates);
 	}
 	cout << numTuples-end[0] << " equal nodes removed. "<< endl;
 
@@ -263,6 +272,7 @@ KdNode* KdNode::createKdTree(KdNode kdNodes[], KdCoord coordinates[],  const sin
 			<< "  initTime = " << initTime << "  sortTime + removeDuplicatesTime = " << sortTime
 			<< "  kdTime = " << kdTime << "  verifyTime = " << verifyTime << endl << endl;
 
+	delete [] end;
 	// Return the pointer to the root of the k-d tree.
 	return &kdNodes[root];
 }
@@ -361,6 +371,7 @@ void KdNode::printKdTree(KdNode kdNodes[], const KdCoord coords[], const sint di
 
 
 
+#include <random>
 /* Create a simple k-d tree and print its topology for inspection. */
 sint main(sint argc, char **argv)
 {
@@ -368,8 +379,8 @@ sint main(sint argc, char **argv)
 	sint numPoints = 4194304;
 	sint extraPoints = 100;
 	sint numDimensions = 3;
-	sint numThreads = 512;
-	sint numBlocks = 32;
+	sint numThreads = 256;
+	sint numBlocks = 1024;
 	sint searchDistance = 20000000;
 	sint maximumNumberOfNodesToPrint = 5;
 
@@ -407,33 +418,88 @@ sint main(sint argc, char **argv)
 	}
 
 	sint  i = maximumNumberOfNodesToPrint + numDimensions + extraPoints;
-	// Declare the two-dimensional coordinates array that contains (x,y,z) coordinates.
-	/*
-    sint coordinates[NUM_TUPLES][DIMENSIONS] = {
-    {2,3,3}, {5,4,2}, {9,6,7}, {4,7,9}, {8,1,5},
-    {7,2,6}, {9,4,1}, {8,4,2}, {9,7,8}, {6,3,1},
-    {3,4,5}, {1,6,8}, {9,5,3}, {2,1,3}, {8,7,6},
-    {5,4,2}, {6,3,1}, {8,7,6}, {9,6,7}, {2,1,3},
-    {7,2,6}, {4,7,9}, {1,6,8}, {3,4,5}, {9,4,1} };
-	 */
-	//  gpu = new Gpu(numThreads,numBlocks,0,numDimensions);
-	Gpu::gpuSetup(2, numThreads,numBlocks,numDimensions);
+	KdCoord *coordinates =NULL;
+	bool isTest = false;
+	//bool isTest = true;
+	if(isTest){
+		numThreads = 32;
+		numBlocks = 1;
+		const sint NUM_TUPLES = 32;
+		const sint DIMENSIONS = 3;
+		numPoints = NUM_TUPLES;
+		numDimensions = DIMENSIONS;
+		// 具有重复坐标的测试数据
+		// {
+			// {2,3,3}, {5,4,2}, {9,6,7}, {4,7,9}, {8,1,5},
+			// {7,2,6}, {9,4,1}, {8,4,2}, {9,7,8}, {6,3,1},
+			// {3,4,5}, {1,6,8}, {9,5,3}, {2,1,3}, {8,7,6},
+			// {5,4,2}, {6,3,1}, {8,7,6}, {9,6,7}, {2,1,3},
+			// {7,2,6}, {4,7,9}, {1,6,8}, {3,4,5}, {9,4,1},
+			// {7,2,5}, {4,7,6}, {1,6,4}, {3,4,6}, {9,4,1}, 
+			// {7,5,6}, {4,8,9}
+			// };
+		// python 数组
+		// [2,3,3, 5,4,2, 9,6,7, 4,7,9, 8,1,5,
+		// 7,2,6, 9,4,1, 8,4,2, 9,7,8, 6,3,1,
+		// 3,4,5, 1,6,8, 9,5,3, 2,1,3, 8,7,6,
+		// 5,4,2, 6,3,1, 8,7,6, 9,6,7, 2,1,3,
+		// 7,2,6, 4,7,9, 1,6,8, 3,4,5, 9,4,1,
+		// 7,2,5, 4,7,6, 1,6,4, 3,4,6, 9,4,1,
+		// 7,5,6, 4,8,9]
+		// 不具重复坐标的测试数据
+		// {
+		// 	{2,3,3}, {5,4,2}, {9,6,7}, {4,7,9}, {8,1,5},
+		// 	{7,2,6}, {9,4,1}, {8,4,2}, {9,7,8}, {6,3,1},
+		// 	{3,4,5}, {1,6,8}, {9,5,3}, {2,1,3}, {8,7,6},
+		// 	{5,4,3}, {6,3,2}, {8,7,7}, {9,6,9}, {2,1,7},
+		// 	{7,2,7}, {4,7,7}, {1,6,9}, {3,4,3}, {9,4,2},
+		// 	{7,2,5}, {4,7,6}, {1,6,4}, {3,4,6}, {9,4,3}, 
+		// 	{7,5,6}, {4,8,9}
+		// 	};
+		KdCoord coords_tmp[NUM_TUPLES][DIMENSIONS] = 
+		{
+			{2,3,3}, {5,4,2}, {9,6,7}, {4,7,9}, {8,1,5},
+			{7,2,6}, {9,4,1}, {8,4,2}, {9,7,8}, {6,3,1},
+			{3,4,5}, {1,6,8}, {9,5,3}, {2,1,3}, {8,7,6},
+			{5,4,2}, {6,3,1}, {8,7,6}, {9,6,7}, {2,1,3},
+			{7,2,6}, {4,7,9}, {1,6,8}, {3,4,5}, {9,4,1},
+			{7,2,5}, {4,7,6}, {1,6,4}, {3,4,6}, {9,4,1}, 
+			{7,5,6}, {4,8,9}
+			};
+		coordinates = new KdCoord[numPoints*numDimensions];
+		for(int m=0;m<NUM_TUPLES;m++){
+			for(int n=0;n<DIMENSIONS;n++)
+				coordinates[m*DIMENSIONS+n] = coords_tmp[m][n];
+		}
+		//  gpu = new Gpu(numThreads,numBlocks,0,numDimensions);
+		//Gpu::gpuSetup(2, numThreads,numBlocks,numDimensions);
+	}
+	else{
+		std::default_random_engine e;
+		std::uniform_real_distribution<double> u(-200000,200000); // 左闭右闭区间
+		//std::uniform_int_distribution<int> u(0,200000); // 左闭右闭区
+		e.seed(0);
+		srand(0);
+		coordinates = new KdCoord[numPoints*numDimensions];
+		for ( i = 0; i<numPoints; i++) {
+			for (sint j=0; j<numDimensions; j++) {
+				//coordinates[i*numDimensions+j] = (KdCoord)rand();
+				coordinates[i*numDimensions+j] = (KdCoord)u(e);
+				//coordinates[i*numDimensions+j] = (KdCoord)e();
+				//coordinates[i*numDimensions+j] = (j==1)? (numPoints-i) : i;
+				//coordinates[i*numDimensions+j] =  i;
+			}
+		}
+	}
+	Gpu::gpuSetup(1, numThreads,numBlocks,numDimensions);
 	if (Gpu::getNumThreads() == 0 || Gpu::getNumBlocks() == 0) {
 		cout << "KdNode Tree cannot be built with " << numThreads << " threads or " << numBlocks << " blocks." << endl;
 		exit(1);
 	}
 	cout << "Points = " << numPoints << " dimensions = " << numDimensions << ", threads = " << numThreads << ", blocks = " << numBlocks << endl;
 
-	srand(0);
-	KdCoord (*coordinates) = new KdCoord[numPoints*numDimensions];
-	for ( i = 0; i<numPoints; i++) {
-		for (sint j=0; j<numDimensions; j++) {
-			coordinates[i*numDimensions+j] = (KdCoord)rand();
-			//coordinates[i*numDimensions+j] = (j==1)? (numPoints-i) : i;
-			//coordinates[i*numDimensions+j] =  i;
-		}
-	}
 
+	//return 0;
 	// Create the k-d tree.  First copy the data to a tuple in its kdNode.
 	// also null out the gt and lt references
 	// create and initialize the kdNodes array
@@ -442,8 +508,13 @@ sint main(sint argc, char **argv)
 		printf("Can't allocate %d kdNodes\n", numPoints);
 		exit (1);
 	}
+	if(isTest) Gpu::printTuples(numPoints, numDimensions, coordinates);
+	// 实际上 createKdTree 只在设备端具有kdNodes数据，kdtree创建完毕并没有同步到主机端，传递kdNodes参数只为了返回 root节点的 kdNode地址
+	// 数据同步到主机端实现在 Gpu::getKdTreeResults
+	KdNode *root = KdNode::createKdTree(kdNodes, coordinates, numDimensions, numPoints, isTest);
+	
 
-	KdNode *root = KdNode::createKdTree(kdNodes, coordinates, numDimensions, numPoints);
+
 
 	// Print the k-d tree "sideways" with the root at the left.
 	cout << endl;
@@ -468,8 +539,8 @@ sint main(sint argc, char **argv)
 	list<KdNode> kdList = root->searchKdTree(kdNodes, coordinates, query, searchDistance, numDimensions, 0);
 	TIMER_STOP(double searchTime);
 	cout << "searchTime = " << fixed << setprecision(2) << searchTime << " seconds" << endl << endl;
-
 	cout << endl << kdList.size() << " nodes within " << searchDistance << " units of ";
+	return 0;
 	KdNode::printTuple(query, numDimensions);
 	cout << " in all dimensions." << endl << endl;
 	if (kdList.size() != 0) {
@@ -481,5 +552,6 @@ sint main(sint argc, char **argv)
 		}
 		cout << endl;
 	}
+	delete [] coordinates;
 	return 0;
 }

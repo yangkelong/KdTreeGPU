@@ -299,7 +299,8 @@ __device__ sint d_partitionError;
 #define PART_SIZE_GT_SUB_PART_SIZE -1
 #define PART_FINISH_DELTA_TOO_LARGE -2
 
-__device__ void cuSmallPartition( const __restrict__ KdCoord coords[],
+//__device__ void cuSmallPartition( const __restrict__ KdCoord coords[],
+__device__ void cuSmallPartition( const KdCoord* __restrict__ coords,
 		refIdx_t refoutxLT[], refIdx_t refoutxGT[], refIdx_t refinx[],
 		const refIdx_t divRef, const sint p, const sint dim, uint segSizex,
 		const uint subWarpSize)
@@ -355,7 +356,8 @@ __device__ void cuSmallPartition( const __restrict__ KdCoord coords[],
 
 }
 
-__global__ void cuPartitionShort( KdNode kdNodes[], const __restrict__ KdCoord coords[],
+//__global__ void cuPartitionShort( KdNode kdNodes[], const __restrict__ KdCoord coords[],
+__global__ void cuPartitionShort( KdNode kdNodes[], const KdCoord* __restrict__ coords,
 		refIdx_t refoutx[], refIdx_t refinx[], refIdx_t refp[],
 		const sint p, const sint dim,
 		refIdx_t midRefs[], refIdx_t lastMidRefs[],
@@ -425,7 +427,7 @@ __global__ void cuPartitionShort( KdNode kdNodes[], const __restrict__ KdCoord c
 	}
 }
 
-__device__ void cuSinglePartition( const __restrict__ KdCoord coords[], refIdx_t refoutxLT[], refIdx_t refoutxGT[], refIdx_t refinx[],
+__device__ void cuSinglePartition( const KdCoord* __restrict__ coords, refIdx_t refoutxLT[], refIdx_t refoutxGT[], refIdx_t refinx[],
 		const refIdx_t divRef, const sint p, const sint dim, uint segSizex, uint segLengthsLT[], uint segLengthsGT[],
 		const sint numTuples, uint warpGroupSize)
 {
@@ -523,7 +525,7 @@ __device__ void cuSinglePartition( const __restrict__ KdCoord coords[], refIdx_t
 	if (thrdIdx == 0 && segLengthsGT != NULL) segLengthsGT[warpIndex] = outCntGT;
 }
 
-__global__ void cuPartitionLWTP( KdNode kdNodes[], const __restrict__ KdCoord coords[],
+__global__ void cuPartitionLWTP( KdNode kdNodes[], const KdCoord* __restrict__ coords,
 		refIdx_t refoutx[], refIdx_t refinx[], refIdx_t refp[],
 		const sint p, const sint dim,
 		refIdx_t midRefs[], refIdx_t lastMidRefs[],
@@ -595,19 +597,30 @@ __global__ void cuPartitionLWTP( KdNode kdNodes[], const __restrict__ KdCoord co
 	}
 }
 
-__global__ void cuPartition( KdNode kdNodes[], const __restrict__ KdCoord coords[],
+// cuPartition<<<numBlocks, numThrdPerBlk, 0, stream>>>(d_kdNodes, d_coords,                   //pointer to coordinates
+// 		l_references[dim], l_references[dim+1], // pointers to the LT and GT partition output arrays
+// 		l_references[r], l_references[p],       // pointers to the partitioned and primary array
+// 		p, dim,                                // axis and number of dimentions
+// 		d_segLengthsLT, d_segLengthsGT,        // used byt the partition kernal to store segment sizes 
+// 		thisMidRefs, 							// array of this midpoint refrences
+// 		lastMidRefs, 							// array of last midpoint refrences
+// 		start, end, remLevels);  
+__global__ void cuPartition( KdNode kdNodes[], const KdCoord* __restrict__ coords,
 		refIdx_t refoutxLT[], refIdx_t refoutxGT[],
 		refIdx_t refinx[], refIdx_t refp[],
 		const sint p, const sint dim,
 		uint segLengthsLT[], uint segLengthsGT[],
 		refIdx_t midRefs[], refIdx_t lastMidRefs[],
 		const sint startIn, const sint endIn, const sint level)
-{
+{	
+	// threadID
 	uint pos = (blockIdx.x * blockDim.x + threadIdx.x);
 	uint allWarps = gridDim.x * blockDim.x / warpSize;
 	uint thrdIdx = (pos & (warpSize-1));
-	uint warpIndex = ((pos - thrdIdx)/warpSize);
-
+	//uint warpIndex = ((pos - thrdIdx)/warpSize);
+	// 束内索引（laneID）
+	// 线程束ID（warpID）
+	uint warpIndex = pos/warpSize;
 	uint start = startIn;
 	uint end = endIn;
 	uint mid;
@@ -725,7 +738,9 @@ void Gpu::closeBuildKdTree() {
 
 void Gpu::partitionDim(KdNode d_kdNodes[], const KdCoord d_coords[], refIdx_t* l_references[],
 		const sint p, const sint dim, const sint numTuples, const sint level, const sint numThreads) {
-
+	// partitionDim( d_kdNodes, d_coord, d_references, p, dim, numTuples, i, numBlocks*numThreads);
+	// const sint numThreads = numBlocks*numThreads 核函数总线程数量
+	// 线程束数量
 	uint numWarps = numThreads/32;
 	uint logNumWarps = (uint)log2((float)numWarps);
 	uint logNumTuples = (uint)ceil(log2((float)numTuples));
@@ -733,6 +748,7 @@ void Gpu::partitionDim(KdNode d_kdNodes[], const KdCoord d_coords[], refIdx_t* l
 	// This is only useful for debug situations.
 	sint numBlocks;
 	sint numThrdPerBlk;
+	// 意义不明，debug测试用？？？总线程数量 > SHARED_SIZE_LIMIT/2时 numThrdPerBlk = SHARED_SIZE_LIMIT/2...
 	if (numThreads >= SHARED_SIZE_LIMIT/2) {
 		numBlocks = numThreads/(SHARED_SIZE_LIMIT/2);
 		numThrdPerBlk = SHARED_SIZE_LIMIT/2;
@@ -740,7 +756,8 @@ void Gpu::partitionDim(KdNode d_kdNodes[], const KdCoord d_coords[], refIdx_t* l
 		numBlocks = 1;
 		numThrdPerBlk = numThreads;
 	}
-
+	// level如果是偶数，refIdx_t* thisMidRefs = d_midRefs[0];refIdx_t* lastMidRefs = d_midRefs[1];
+	// level如果是奇数，refIdx_t* thisMidRefs = d_midRefs[1];refIdx_t* lastMidRefs = d_midRefs[0];
 	refIdx_t* thisMidRefs = d_midRefs[level % 2]; // Find out if this is an odd or even level
 	refIdx_t* lastMidRefs = d_midRefs[(level-1) % 2]; // Find out if this is an odd or even level
 	if (level == 0) {
@@ -765,20 +782,20 @@ void Gpu::partitionDim(KdNode d_kdNodes[], const KdCoord d_coords[], refIdx_t* l
 	// When the number of partitions to be performed is less that the number of
 	// warps, the partition kernel will apply multiple warps to each partition
 	// This is the case where the segLength arrays are needed
+	// 深度为level时分区数量为：2^level， 当分区数量<线程束数量时即 2^level<NumWarps <==> level < logNumWarps时
+	// 该分区器为每个要分区的数组分配相同数量的线程束，然后在这些分配的线程束之间划分该数组
 	sint loopLevels;
 	sint remLevels;
 	if (level < logNumWarps){
 		loopLevels = 0;
 		remLevels = level;
 
-
 		sint start = 0;
 		sint end = numTuples-1;
-
+		// 循环处理除当前主键p 以外的其他轴r 重新排序
 		for (sint thisDim = 1;  thisDim < dim; thisDim++) {  // Partition every dimension except the p partition.
 			sint r = thisDim + p;
 			r = (r >= dim) ? r-dim : r;
-
 #pragma omp critical (launchLock)
 			{
 				setDevice();
@@ -891,6 +908,7 @@ void Gpu::partitionDim(KdNode d_kdNodes[], const KdCoord d_coords[], refIdx_t* l
 #endif
 
 	// Get the mid values back but only on the first dimension processed of level 0.  This will be the root node
+	// level为0时 对根节点赋值
 	if (level == 0) {
 		checkCudaErrors(cudaMemcpyAsync(&rootNode, d_midRefs[0], sizeof(refIdx_t), cudaMemcpyDeviceToHost, stream));
 	}

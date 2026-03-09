@@ -38,9 +38,10 @@
 #include <iostream>
 #include <stdio.h>
 #include <stdlib.h>
-#include <unistd.h>
+#include <io.h>
+#include <process.h>
+// #include <unistd.h>
 #include <helper_cuda.h>
-
 
 using namespace std;
 
@@ -70,7 +71,10 @@ public:
 	static sint     getNumGPUs() {return numGPUs;}
 	static void     gpuSetup(int gpu_max, int threads, int blocks, int dim); // GPU discovery and multiple GPU static variable setup.
 	static void     initializeKdNodesArray(KdCoord coordinates[], const sint numTuples, const sint dim);
-	static void     mergeSort(sint end[], const sint numTuples, const sint dim);
+	static void     mergeSort(sint end[], const sint numTuples, const sint dim, bool isTest = false);
+	static void     thrustLexsort(sint end[], const sint numTuples, const sint dim, bool isTest = false);
+	static void 	printDupTuple(sint end, const sint numTuples, const sint dim, KdCoord* coords);
+	static void		printTuples(const sint numTuples, const sint dim, KdCoord* coords, refIdx_t* reference=NULL);
 	static refIdx_t buildKdTree(KdNode kdNodes[], const sint numTuples, const sint dim);
 	static sint     verifyKdTree(KdNode kdNodes[], const sint root, const sint dim, const sint numTuples);
 	static void     getKdTreeResults(KdNode kdNodes[], KdCoord coord[], const sint numTuples, const sint dim);
@@ -172,6 +176,9 @@ private:
 	void initializeReferenceGPU(const sint numTuples, const sint p, const sint dim);
 	void mergeSortRangeGPU(const sint start, const sint num, const sint from, const sint to,
 			const sint p, const sint dim);
+	void thrustSortV1();
+	void printTuplesSortByAxis(const sint p, const refIdx_t num);
+	void printDups(const sint end, const sint numTuples, const sint dim, KdCoord* coords);
 	sint removeDuplicatesGPU(const sint start, const sint num, const sint from, const sint to,
 			const sint p, const sint dim, Gpu* otherGpu = NULL, sint otherNum = 0);
 	refIdx_t buildKdTreeGPU(const sint numTuples, const int startP, const sint dim);

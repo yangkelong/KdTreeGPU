@@ -51,6 +51,7 @@
 #include "mergeSort_common.h"
 #include "removeDups_common.h"
 #include "buildKdTree_common.h"
+#include "ThrustSort.h"
 
 sint Gpu::numGPUs = 0;
 Gpu* Gpu::gpus[MAX_GPUS] = {NULL};
@@ -169,34 +170,41 @@ __global__ void cuCopyCoordinate(const KdCoord coord[], KdCoord d_sval[], const 
 void Gpu::initializeKdNodesArrayGPU(const KdCoord coordinates[], const sint numTuples, const sint dim){
 	// Make this whole fuction critical so that memory allocations will not fail.
 #pragma omp critical (launchLock)
-	{
+	{	
+		// 设置gpu设备
 		setDevice();
 		// First allocate memory for the coordinate array and copy it to the device
 		if (d_coord == NULL) {
-			checkCudaErrors(cudaMalloc((void **) &d_coord, (numTuples+1)*sizeof(int)*dim)); // Allocate an extra for max coord
-			checkCudaErrors(cudaMemcpyAsync(d_coord, coordinates, numTuples*sizeof(int)*dim, cudaMemcpyHostToDevice, stream));
+			// 分配坐标设备显存	d_coord，d_coord为什么大小为numTuples+1
+			checkCudaErrors(cudaMalloc((void **) &d_coord, (numTuples+1)*sizeof(KdCoord)*dim)); // Allocate an extra for max coord
+			// 复制前numTuples个坐标数据到 d_coord
+			checkCudaErrors(cudaMemcpyAsync(d_coord, coordinates, numTuples*sizeof(KdCoord)*dim, cudaMemcpyHostToDevice, stream));
 		} else if (d_coord != NULL) {
 			cout << "initializeKdNodesArrayGPU Error: coordinate array already allocated" << endl;
 			exit(1);
 		}
 
 		// Add an extra tuple at the end with all max values.
-		KdCoord tmp[dim];
+		// KdCoord tmp[dim];
+		// 创建临时数组tmp 并分配最值，数组只包含dim个数据即一个坐标点，复制第numTuples+1 个数据到 d_coord
+		KdCoord* tmp = new KdCoord[dim];
 		for (int i=0; i<dim; i++){
 			tmp[i] = std::numeric_limits<KdCoord>::max();
 		}
+		// 
 		checkCudaErrors(cudaMemcpyAsync(d_coord+numTuples*dim, tmp, sizeof(KdCoord)*dim, cudaMemcpyHostToDevice, stream));
 
-		// Then allocate the kdNode Array
+		// Then allocate the kdNode Array，分配树节点设备显存 d_kdNodes
 		if(d_kdNodes == NULL) {
 			checkCudaErrors(cudaMalloc((void **) &d_kdNodes, numTuples*sizeof(KdNode)));
 		} else {
 			cout << "InitialzeKdNode Error: kdNodes array already allocated" << endl;
 			exit(1);
 		}
-		// Call the init routine
+		// Call the init routine, 初始化节点编号0 1 2...，节点左右子节点编号 -1
 		cuInitializeKdNodesArray<<<numBlocks, numThreads, 0, stream>>>(d_kdNodes, d_coord, numTuples, dim, numThreads*numBlocks);
 		checkCudaErrors(cudaGetLastError());
+		delete[] tmp;
 	}
 }
 
@@ -207,6 +215,7 @@ void Gpu::initializeKdNodesArrayGPU(const KdCoord coordinates[], const sint numT
  * Inputs
  * kdNodes[]      pointer to a cpu side kdNodes array.  If not null, the GPU side kdNodes array is copied to it.
  *                Normally this should be null
+ * kd tree节点数目 同时也是坐标点的个数即元组数组个数
  * coordinates[]  Pointer to the CPU coordinate data.
  * numTuples      sint indicating number of coordinates and the number of kdNodes to be created
  * dim            number of dimensions.
@@ -219,7 +228,11 @@ void Gpu::initializeKdNodesArray(KdCoord coordinates[], const sint numTuples, co
 	}
 #pragma omp parallel for
 	for (int gpuCnt = 0;  gpuCnt<numGPUs; gpuCnt++) {
+		// 多个GPU情况下将 坐标点数组 coordinates划分为多个分区（更好的方式是不是应该先在某个方向上排序再划分）
+        // numTuples/numGPUs为每个GPU处理的点个数
+		// ct 每个GPU的坐标数组首元素指针，这里要更改 numTuples/numGPUs，numTuples为奇数可能有问题
 		KdCoord* ct = coordinates + gpuCnt * dim * numTuples/numGPUs;
+		// 初始化每个gpu实例要处理的坐标数据
 		gpus[gpuCnt]->initializeKdNodesArrayGPU(ct, numTuples/numGPUs, dim);
 	}
 }
@@ -283,9 +296,11 @@ __global__ void cuInitializeReference(refIdx_t reference[], sint numTuples){
 
 	sint index = threadIdx.x + blockIdx.x * blockDim.x;
 	sint stride = blockDim.x * gridDim.x;
-
+	// if(index==1){
+	// 	printf("gridDim.x:%d; blockDim.x:%d; stride:%d", gridDim.x, blockDim.x, stride);
+	// }
 	for ( sint j = 0+index; j < numTuples; j+=stride) {
-		reference[j] = (refIdx_t)j;
+		reference[j] = (refIdx_t)j; // 初始化为索引位置
 	}
 }
 
@@ -304,15 +319,16 @@ void Gpu::initializeReferenceGPU(const sint numTuples, const sint p, const sint 
 	setDevice();
 	for(sint i = 0;  i < dim+2; i++) { // Take care of any null pointer
 		if (d_references[i] == NULL) {
-			// Allocate the space in the GPU
-			checkCudaErrors(cudaMalloc((void **) &d_references[i], numTuples*sizeof(uint)));
+			// Allocate the space in the GPU, 是不是应该改为 sizeof(refIdx_t)
+			//checkCudaErrors(cudaMalloc((void **) &d_references[i], numTuples*sizeof(uint)));
+			checkCudaErrors(cudaMalloc((void **) &d_references[i], numTuples*sizeof(refIdx_t)));
 		}
 	}
 	// Now initialize on the first dim arrays
 #pragma omp critical (launchLock)
 	{
 		setDevice();
-		cuInitializeReference<<<numBlocks,numThreads, 0, stream>>>(d_references[p], numTuples);
+		cuInitializeReference<<<numBlocks, numThreads, 0, stream>>>(d_references[p], numTuples);
 		checkCudaErrors(cudaGetLastError());
 	}
 }
@@ -358,14 +374,15 @@ void Gpu::getCoordinatesFromGPU(KdCoord* coord,  const uint numTuples,  const si
 /*
  * mergeSortRangeGPU is a Gpu class method that performs the sort on one dimension and in one GPU.
  * Inputs
- * start            integer offset into the references[from] array where of where to start the sort
- * num              number of elements to sort
+ * start            integer offset into the references[from] array where of where to start the sort  偏移量
+ * num              number of elements to sort  排序的元素数目
  * from             index of the references array to sort from
  * to               index of the references array to sort to
- * p                primary coordinate on which the sort will occur
+ * p                primary coordinate on which the sort will occur  排序主键 0:x, 1:y, 2:z
  * dim              number of dimensions
  * Output
  */
+// gpus[0]->mergeSortRangeGPU(0, NperG, p, dim, p, dim);
 void Gpu::mergeSortRangeGPU(const sint start, const sint num, const sint from, const sint to, const sint p, const sint dim){
 	setDevice();
 	// First check that memory on the GPU has been allocated
@@ -380,7 +397,8 @@ void Gpu::mergeSortRangeGPU(const sint start, const sint num, const sint from, c
 		setDevice();
 		if (d_values[from] == NULL){
 			checkCudaErrors(cudaMalloc((void **) &d_values[from], num*sizeof(KdCoord)));
-			// Copy the coordinate of interest to the refVal array
+			// Copy the coordinate of interest to the refVal array  将感兴趣的坐标复制到 refVal 数组中即 d_values[from]
+			// cuCopyCoordinate(const KdCoord coord[], KdCoord d_sval[], const refIdx_t d_ref[], const sint p, const sint dim, const sint numTuples)
 			cuCopyCoordinate<<<numBlocks,numThreads, 0, stream>>>(d_coord+start*dim, d_values[from], d_references[from], from, dim, num);
 		}
 		if (d_values[to] == NULL)
@@ -396,11 +414,49 @@ void Gpu::mergeSortRangeGPU(const sint start, const sint num, const sint from, c
 	);
 }
 
+
+__global__ void cuInitializeReferencesValues(sint num, const KdCoord* __restrict__ coord, refIdx_t* __restrict__ reference_x, refIdx_t* __restrict__ reference_y, 
+refIdx_t* __restrict__ reference_z, KdCoord* __restrict__ value_x, KdCoord* __restrict__ value_y, KdCoord* __restrict__ value_z){
+	sint index = threadIdx.x + blockIdx.x * blockDim.x;
+	sint stride = blockDim.x * gridDim.x;
+	for ( sint j = 0+index; j < num; j+=stride) {
+		refIdx_t j_ = (refIdx_t)j;
+		reference_x[j] = j_; // 初始化为索引位置
+		reference_y[j] = j_;
+		reference_z[j] = j_;
+		refIdx_t index = 3*j_;
+		value_x[j_] = coord[index];
+		value_y[j_] = coord[index+1];
+		value_z[j_] = coord[index+2];
+	}
+}
+
+void Gpu::thrustSortV1(){
+	for(sint i = 0;  i < dimen+2; i++) {
+		checkCudaErrors(cudaMalloc((void **) &d_references[i], num*sizeof(refIdx_t)));
+	}
+	// 兼容 mergesort dimen+1，实际上可以为dimen，但是Gpu析构函数中 为dimen+1
+	// my_lexsort d_value dimen+1; my_lexsort2 dimen
+	for(int p=0;p<=dimen;p++)
+		checkCudaErrors(cudaMalloc((void **) &d_values[p], num*sizeof(KdCoord)));
+	// 初始化d_values d_references
+	cuInitializeReferencesValues<<<numBlocks,numThreads, 0, stream>>>(num, d_coord, d_references[0], d_references[1], d_references[2], d_values[0], d_values[1], d_values[2]);
+	// lexsort
+	my_lexsort(num, d_references, d_values);
+	//my_lexsort2(num, d_references, d_values);
+	// 释放 d_values
+	for (int p=0;  p<=dimen; p++) {
+		checkCudaErrors(cudaFree(d_values[p]));
+	}
+}
+
+
 /*
  * removeDuplicatesGPU is a Gpu class method that performs the  duplicates removal for one of
  * the dimensions of the coordinates.
  * Inputs
  * start            integer offset into the references[from] array where of where to start the removal
+ *  start 参数标记从哪个 references[from]数组多少偏移量开始执行移除重复元素？？？
  * num              number of elements to check for removal
  * from             index of the references array to remove from
  * to               index of the references arry to put the results
@@ -410,6 +466,7 @@ void Gpu::mergeSortRangeGPU(const sint start, const sint num, const sint from, c
  *                  GPU to the first tuple in this one.
  * otherNum         number of tuples in the other GPU.
  * Output
+ * end ??? 
  */
 sint Gpu::removeDuplicatesGPU(const sint start, const sint num, const sint from, const sint to,
 		const sint p, const sint dim, Gpu* otherGpu, sint otherNum){
@@ -560,12 +617,21 @@ void Gpu::swapMergeGPU(sint start, sint num, sint from, sint to, sint mergePoint
  * Output
  * end[]            pointer to an array continuing the number of references after duplicate removal. 
  *                  This method writes to the pth entry in that array.
+ *  指向一个数组的指针，该数组在删除重复项后继续表示引用的数目。该方法写入该数组中的第p项。即执行删除重复条目后，还剩多少个未重复元素的数量
+ *  references[:end[p]]  = 未重复元素的reference数组；references[end[p]:] = 重复元素的reference数组部分
  */
-void Gpu::mergeSort(sint end[], const sint numTuples, const sint dim){
+void Gpu::mergeSort(sint end[], const sint numTuples, const sint dim, bool isTest){
+	//int gpuEnds[numGPUs][dim];
 
-	int gpuEnds[numGPUs][dim];
+	int ** gpuEnds = new int*[numGPUs];
+
+	for(int i=0;i<numGPUs;i++)
+        gpuEnds[i] = new int[dim];
+	
+	// 每个GPU要处理元素数量，奇数情况下可能有问题
 	sint NperG = numTuples/numGPUs;
 	refIdx_t maxRef = NperG;
+	// initMergeSortSmpl closeMergeSortSmpl在mergeSort.cu 中实现
 	for (int i=0; i<numGPUs; i++) gpus[i]->initMergeSortSmpl(numTuples);
 
 	if (numGPUs > 1) {
@@ -623,23 +689,139 @@ void Gpu::mergeSort(sint end[], const sint numTuples, const sint dim){
 		//Get first node
 		gpus[0]->setDevice();
 		for (int p=0;  p<dim; p++) {
+			// 分配d_references 显存，并初始化d_references[p]
 			gpus[0]->initializeReferenceGPU(NperG, p, dim);
+			// 对坐标轴 p 进行（主键）排序
+			// const sint start, const sint num, const sint from, const sint to, const sint p, const sint dim
+			// 偏移量，排序元素数量，from ，to，p 排序主轴，维度
+			// Note. from:p, to:dim  因此mergeSortRangeGPU函数执行完毕后 d_values[dim], d_references[dim] 为排序后的
 			gpus[0]->mergeSortRangeGPU(0, NperG, p, dim, p, dim);
+			if(isTest&&(p==0)){
+				std::cout<<"after sorted;"<<std::endl;
+				gpus[0]->printTuplesSortByAxis(dim, NperG);
+			}
+			// removeDuplicatesGPU(const sint start, const sint num, const sint from, const sint to, const sint p, const sint dim, Gpu* otherGpu = NULL, sint otherNum = 0);
+			// from:dim, to:p  因此removeDuplicatesGPU函数执行完毕后 d_values[p], d_references[p] 为排序+去重后的
 			end[p] = gpus[0]->removeDuplicatesGPU(0, NperG, dim, p, p, dim);
+			if(isTest&&(p==0)){
+				std::cout<<"after remove dups;"<<std::endl;
+				gpus[0]->printTuplesSortByAxis(0, NperG);
+			}
 		}
-
+		if(isTest){
+			std::cout<<"after sort0"<<std::endl;
+			gpus[0]->printTuplesSortByAxis(0, numTuples);
+			std::cout<<"after sort1"<<std::endl;
+			gpus[0]->printTuplesSortByAxis(1, numTuples);
+			std::cout<<"after sort2"<<std::endl;
+			gpus[0]->printTuplesSortByAxis(2, numTuples);
+		}
+		// 未重复元素数量 num
 		gpus[0]->num = end[0];
 	}
 	sync(); // Make sure all GPUs are done before freeing memory.
-	// Free the value arrays because they are not needed any more.
+	// Free the value arrays because they are not needed any more.  
+	// 释放 d_values
 	for (int gpuCnt = 0;  gpuCnt<numGPUs; gpuCnt++){
 		gpus[gpuCnt]->closeMergeSortSmpl();
 		for (int p=0;  p<=dim; p++) {
 			checkCudaErrors(cudaFree(gpus[gpuCnt]->d_values[p]));
 		}
 	}
+	// delete gpuEnds
+	for(int i=0;i<numGPUs;i++)
+        delete []gpuEnds[i];
+    delete []gpuEnds;
+	
 }
 
+void  Gpu::thrustLexsort(sint end[], const sint numTuples, const sint dim, bool isTest){
+	// 不作去重
+	for (int p=0;  p<dim; p++) end[p] = numTuples;
+	gpus[0]->num = end[0];
+	// 目前只实现单Gpu，dim=3
+	if(numGPUs!=1)exit(-1);
+	if(dim!=3)exit(-1);
+	gpus[0]->setDevice();
+	// 
+	gpus[0]->thrustSortV1();
+	// 排序完成后 d_coords 不变，只生成 xyz yzx zxy作超级键的d_references, d_values 没必要更改
+	if(isTest){
+		std::cout<<"after sort0"<<std::endl;
+		gpus[0]->printTuplesSortByAxis(0, numTuples);
+		std::cout<<"after sort1"<<std::endl;
+		gpus[0]->printTuplesSortByAxis(1, numTuples);
+		std::cout<<"after sort2"<<std::endl;
+		gpus[0]->printTuplesSortByAxis(2, numTuples);
+	}
+}
+
+
+// 打印重复单元索引和对应元素值
+void Gpu::printDupTuple(sint end, const sint numTuples, const sint dim, KdCoord* coords){
+	
+	gpus[0]->printDups(end, numTuples, dim, coords);
+}
+
+// 打印数组，gpu实例方法
+void Gpu::printTuplesSortByAxis(const sint p, const refIdx_t num){
+	KdCoord* coordinates = new KdCoord[num*dimen];
+	refIdx_t* reference_x = new refIdx_t[num];
+	cudaMemcpy(coordinates, d_coord, sizeof(KdCoord)*num*dimen, cudaMemcpyDeviceToHost);
+	cudaMemcpy(reference_x, d_references[p], sizeof(refIdx_t)*num, cudaMemcpyDeviceToHost);
+	Gpu::printTuples(num, dimen, coordinates, reference_x);
+	delete[] coordinates;
+	delete[] reference_x;
+}
+
+// 打印数组, 类方法
+void Gpu::printTuples(const sint numTuples, const sint dim, KdCoord* coords, refIdx_t* reference){
+	refIdx_t index;
+	if (reference == NULL) {
+		for(int i=0;i<numTuples;i++){
+			index = i;
+			std::cout<<index<<","<<"(";
+			for(int j=0;j<dim;j++){
+				if(j==(dim-1))
+					std::cout<< coords[index*dim+j];
+				else
+					std::cout<< coords[index*dim+j]<<",";
+			}
+			std::cout<<")"<<std::endl;
+		}
+	}
+	else{
+		for(int i=0;i<numTuples;i++){
+			index =  reference[i];
+			std::cout<<index<<","<<"(";
+			for(int j=0;j<dim;j++){
+				if(j==(dim-1))
+					std::cout<< coords[index*dim+j];
+				else
+					std::cout<< coords[index*dim+j]<<",";
+			}
+			std::cout<<")"<<std::endl;
+		}
+	}
+}
+
+void Gpu::printDups(const sint end, const sint numTuples, const sint dim, KdCoord* coords){
+	refIdx_t* reference_x = new refIdx_t[numTuples];
+	//cudaMemcpyAsync(d_coord, coordinates, numTuples*sizeof(KdCoord)*dim, cudaMemcpyHostToDevice, stream);
+	cudaMemcpy(reference_x, d_references[0], sizeof(refIdx_t)*numTuples, cudaMemcpyDeviceToHost);
+	for(sint i=end;i<numTuples;i++){
+		refIdx_t index = reference_x[i];
+		std::cout<<"index:"<<index<<"; point:"<<"(";
+		for(sint j =0;j<dim;j++){
+			if(j==(dim-1))
+				std::cout<< coords[index*dim+j];
+			else
+				std::cout<< coords[index*dim+j]<<",";
+		}
+		std::cout<<")"<<std::endl;
+	}
+	delete[] reference_x;
+}
 
 /*
  * buildKdTreeGPU is a Gpu class method that prepares the data for the gpu side partitioning and build tree
@@ -690,6 +872,7 @@ refIdx_t Gpu::buildKdTreeGPU(const sint numTuples, const int startP, const sint 
  *
  * Return 			index of the root node in the KdNodes array,.
  */
+
 refIdx_t Gpu::buildKdTree(KdNode kdNodes[], const sint numTuples, const sint dim) {
 
 	for (int gpuCnt = 0;  gpuCnt<numGPUs; gpuCnt++) gpus[gpuCnt]->initBuildKdTree();
@@ -986,7 +1169,8 @@ sint Gpu::verifyKdTree(KdNode kdNodes[], const sint root, const sint dim, const 
 	// Set up memory for the verify tree functions
 	for (int gpuCnt = 0;  gpuCnt<numGPUs; gpuCnt++) gpus[gpuCnt]->initVerifyKdTree();
 
-	sint nodeCnts[numGPUs]; // to store the per gpu node counts.
+	//sint nodeCnts[numGPUs]; // to store the per gpu node counts.
+	sint* nodeCnts = new sint [numGPUs];
 	if (numGPUs==2) {
 #pragma omp parallel for
 		for (int gpuCnt = 0;  gpuCnt<numGPUs; gpuCnt++){
@@ -1000,7 +1184,7 @@ sint Gpu::verifyKdTree(KdNode kdNodes[], const sint root, const sint dim, const 
 	for (int i = 0;  i<numGPUs; i++) nodeCnt += nodeCnts[i];
 	// free the memory used for verifying the tree.
 	for (int gpuCnt = 0;  gpuCnt<numGPUs; gpuCnt++) gpus[gpuCnt]->closeVerifyKdTree();
-
+	delete [] nodeCnts;
 	return nodeCnt;
 }
 
